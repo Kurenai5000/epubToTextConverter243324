@@ -14,7 +14,9 @@ Otherwise do ./epub2txt filename/command if using locally.
 
 Command list -
 epub2txt book.epub   # single file -> book.txt
+
 epub2txt all         # this folder + every subfolder, recursively
+
 epub2txt folder      # only what's in this folder (no recursion)
 
 Version 1.0.2
