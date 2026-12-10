@@ -13,6 +13,7 @@ How to use - type in epub2txt and then filename or command in your bash terminal
 Otherwise do ./epub2txt filename/command if using locally.
 
 Command list -
+
 epub2txt book.epub   # single file -> book.txt
 
 epub2txt all         # this folder + every subfolder, recursively
