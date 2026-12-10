@@ -3,7 +3,10 @@
  *
  * Usage:
  *   epub2txt book.epub          -> writes book.txt
- *   epub2txt                    -> prompts for a filename
+ *   epub2txt all                -> converts every .epub in this directory and
+ *                                  in all of its subdirectories, recursively
+ *   epub2txt folder             -> converts every .epub in the current directory
+ *   epub2txt                    -> prompts for a filename (or "all"/"folder")
  *
  * Build:
  *   cc -O2 -o epub2txt epub2txt.c -lz
@@ -19,6 +22,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <zlib.h>
 
 /* ------------------------------------------------------------------ */
@@ -842,6 +847,178 @@ static char *make_output_path(const char *input) {
     return out;
 }
 
+/* ------------------------------------------------------------------ */
+/* Batch conversion                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char **names;
+    size_t count;
+    int oom;
+} PathList;
+
+static void path_list_free(PathList *l) {
+    for (size_t i = 0; i < l->count; i++)
+        free(l->names[i]);
+    free(l->names);
+    l->names = NULL;
+    l->count = 0;
+}
+
+static void path_list_add(PathList *l, char *path) {
+    if (!path) {
+        l->oom = 1;
+        return;
+    }
+    char **nn = realloc(l->names, (l->count + 1) * sizeof(char *));
+    if (!nn) {
+        free(path);
+        l->oom = 1;
+        return;
+    }
+    l->names = nn;
+    l->names[l->count++] = path;
+}
+
+/* Join a directory and a filename. An empty dir means "no prefix". */
+static char *path_concat(const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    int slash = dl > 0 && dir[dl - 1] != '/';
+    char *out = malloc(dl + (size_t)slash + nl + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, dir, dl);
+    size_t off = dl;
+    if (slash)
+        out[off++] = '/';
+    memcpy(out + off, name, nl + 1);
+    return out;
+}
+
+static int is_epub_name(const char *name) {
+    size_t n = strlen(name);
+    return n >= 5 && strcasecmp(name + n - 5, ".epub") == 0;
+}
+
+static int cmp_names(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Add the .epub files in dir to the list. When recurse is non-zero the
+ * subdirectories are walked as well; symlinks are skipped so that a
+ * self-referencing directory cannot loop forever. */
+static void collect_epubs(const char *dir, int recurse, PathList *list) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        fprintf(stderr, "warning: cannot read directory '%s': %s\n",
+                dir, strerror(errno));
+        return;
+    }
+
+    /* Paths at the top level are listed without a leading "./". */
+    const char *prefix = strcmp(dir, ".") == 0 ? "" : dir;
+    char **subdirs = NULL;
+    size_t subcount = 0;
+
+    struct dirent *ent;
+    while (!list->oom && (ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+
+        char *full = path_concat(prefix, ent->d_name);
+        if (!full) {
+            list->oom = 1;
+            break;
+        }
+
+        struct stat st;
+        if (lstat(full, &st) != 0) {
+            free(full);
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            if (recurse) {
+                char **ns = realloc(subdirs, (subcount + 1) * sizeof(char *));
+                if (!ns) {
+                    free(full);
+                    list->oom = 1;
+                    break;
+                }
+                subdirs = ns;
+                subdirs[subcount++] = full;
+                continue;
+            }
+        } else if (S_ISREG(st.st_mode) && is_epub_name(ent->d_name)) {
+            path_list_add(list, full);
+            continue;
+        }
+        free(full);
+    }
+    closedir(d);
+
+    for (size_t i = 0; i < subcount; i++) {
+        collect_epubs(subdirs[i], recurse, list);
+        free(subdirs[i]);
+    }
+    free(subdirs);
+}
+
+/* Convert every path in the list, returning non-zero on any failure. */
+static int convert_list(PathList *list, const char *none_msg) {
+    if (list->oom) {
+        fprintf(stderr, "error: out of memory\n");
+        path_list_free(list);
+        return 1;
+    }
+
+    if (list->count == 0) {
+        printf("%s\n", none_msg);
+        path_list_free(list);
+        return 1;
+    }
+
+    qsort(list->names, list->count, sizeof(char *), cmp_names);
+
+    int failures = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        printf("[%zu/%zu] %s\n", i + 1, list->count, list->names[i]);
+        char *out_path = make_output_path(list->names[i]);
+        if (!out_path) {
+            fprintf(stderr, "error: out of memory\n");
+            failures++;
+            continue;
+        }
+        if (convert(list->names[i], out_path) != 0)
+            failures++;
+        free(out_path);
+    }
+
+    printf("converted %zu of %zu file%s\n",
+           list->count - (size_t)failures, list->count,
+           list->count == 1 ? "" : "s");
+
+    path_list_free(list);
+    return failures ? 1 : 0;
+}
+
+/* Convert every .epub file in the current directory. */
+static int convert_here(void) {
+    PathList list = {NULL, 0, 0};
+    collect_epubs(".", 0, &list);
+    return convert_list(&list, "no .epub files found in the current directory");
+}
+
+/* Convert every .epub file in the current directory and its subdirectories. */
+static int convert_recursive(void) {
+    PathList list = {NULL, 0, 0};
+    collect_epubs(".", 1, &list);
+    return convert_list(&list,
+                        "no .epub files found in the current directory "
+                        "or its subdirectories");
+}
+
 int main(int argc, char **argv) {
     char *input = NULL;
     char input_buf[4096];
@@ -864,6 +1041,12 @@ int main(int argc, char **argv) {
         }
         input = input_buf;
     }
+
+    if (strcasecmp(input, "all") == 0)
+        return convert_recursive();
+
+    if (strcasecmp(input, "folder") == 0)
+        return convert_here();
 
     char *out_path = make_output_path(input);
     if (!out_path) {
